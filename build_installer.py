@@ -228,9 +228,12 @@ def _render_progress(label, pct, detail=""):
 
 
 def _stream_process_progress(cmd, cwd, label, on_line):
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
