@@ -3,16 +3,20 @@ from PyQt6.QtWidgets import (
     QDateEdit, QPushButton, QLabel, QHeaderView
 )
 from PyQt6.QtCore import QDate, Qt
-from app.db import get_db
-from app.orm_models import Bill, Customer
+from app.models import BillModel
 
 from app.ui_styles import TOTAL_LABEL_STYLE
 
 class ReportsDialog(QDialog):
+    PAGE_SIZE = 500
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Sales Reports")
         self.resize(900, 700)
+        self.current_page = 0
+        self.total_count = 0
+        self.last_range = None
         self.init_ui()
 
     def init_ui(self):
@@ -52,44 +56,80 @@ class ReportsDialog(QDialog):
         self.table.verticalHeader().setVisible(False)
         layout.addWidget(self.table)
 
-        # Summary
+        # Pagination + Summary
+        bottom_layout = QHBoxLayout()
+        self.btn_prev = QPushButton("◀ Prev")
+        self.btn_prev.clicked.connect(self.prev_page)
+        self.btn_prev.setEnabled(False)
+        self.lbl_page = QLabel("No report generated")
+        self.btn_next = QPushButton("Next ▶")
+        self.btn_next.clicked.connect(self.next_page)
+        self.btn_next.setEnabled(False)
+
         self.lbl_total_sales = QLabel("Total Sales: ₹0.00")
         self.lbl_total_sales.setStyleSheet(TOTAL_LABEL_STYLE)
         self.lbl_total_sales.setAlignment(Qt.AlignmentFlag.AlignRight)
-        layout.addWidget(self.lbl_total_sales)
+
+        bottom_layout.addWidget(self.btn_prev)
+        bottom_layout.addWidget(self.lbl_page)
+        bottom_layout.addWidget(self.btn_next)
+        bottom_layout.addStretch()
+        bottom_layout.addWidget(self.lbl_total_sales)
+        layout.addLayout(bottom_layout)
 
         self.setLayout(layout)
 
     def generate_report(self):
         start = self.start_date.date().toString("yyyy-MM-dd")
         end = self.end_date.date().toString("yyyy-MM-dd")
-        
-        # Add time to cover the full end day
-        start_ts = f"{start} 00:00:00"
-        end_ts = f"{end} 23:59:59"
+        self.last_range = (f"{start} 00:00:00", f"{end} 23:59:59")
+        self.current_page = 0
+        self.total_count, total_sales = BillModel.get_report_summary(*self.last_range)
+        self.lbl_total_sales.setText(f"Total Sales ({self.total_count} bills): ₹{total_sales:.2f}")
+        self._load_page()
 
-        session = get_db()
+    def _load_page(self):
+        if not self.last_range:
+            return
+        start_ts, end_ts = self.last_range
+        offset = self.current_page * self.PAGE_SIZE
+        self.current_bills = BillModel.get_report_bills_paginated(
+            start_ts, end_ts, limit=self.PAGE_SIZE, offset=offset
+        )
+
+        self.table.setUpdatesEnabled(False)
         try:
-            bills_orm = session.query(Bill).filter(Bill.date_time.between(start_ts, end_ts)).all()
-            self.current_bills = [b.to_dict() for b in bills_orm]
+            self.table.setRowCount(len(self.current_bills))
+            for row, bill in enumerate(self.current_bills):
+                self.table.setItem(row, 0, QTableWidgetItem(bill['date_time']))
+                self.table.setItem(row, 1, QTableWidgetItem(bill['bill_number']))
+                self.table.setItem(row, 2, QTableWidgetItem(bill['customer_name'] or "Walk-in"))
+                self.table.setItem(row, 3, QTableWidgetItem(bill['payment_method']))
+                self.table.setItem(row, 4, QTableWidgetItem(f"₹{bill['grand_total']:.2f}"))
         finally:
-            session.close()
+            self.table.setUpdatesEnabled(True)
 
-        self.table.setRowCount(len(self.current_bills))
-        total_sales = 0
+        if self.total_count == 0:
+            self.lbl_page.setText("0 bills")
+        else:
+            start_idx = offset + 1
+            end_idx = min(offset + len(self.current_bills), self.total_count)
+            self.lbl_page.setText(f"Showing {start_idx}–{end_idx} of {self.total_count}")
+        self.btn_prev.setEnabled(self.current_page > 0)
+        self.btn_next.setEnabled((offset + self.PAGE_SIZE) < self.total_count)
 
-        for row, bill in enumerate(self.current_bills):
-            self.table.setItem(row, 0, QTableWidgetItem(bill['date_time']))
-            self.table.setItem(row, 1, QTableWidgetItem(bill['bill_number']))
-            self.table.setItem(row, 2, QTableWidgetItem(bill['customer_name'] or "Walk-in"))
-            self.table.setItem(row, 3, QTableWidgetItem(bill['payment_method']))
-            self.table.setItem(row, 4, QTableWidgetItem(f"₹{bill['grand_total']:.2f}"))
-            total_sales += bill['grand_total']
+    def prev_page(self):
+        if self.current_page > 0:
+            self.current_page -= 1
+            self._load_page()
 
-        self.lbl_total_sales.setText(f"Total Sales: ₹{total_sales:.2f}")
+    def next_page(self):
+        if (self.current_page + 1) * self.PAGE_SIZE < self.total_count:
+            self.current_page += 1
+            self._load_page()
 
     def export_to_excel(self):
-        if not hasattr(self, 'current_bills') or not self.current_bills:
+        if not self.last_range or self.total_count == 0:
             from app.ui_error_handler import show_error
             show_error(self, "No Data", "Generate a report first.")
             return
@@ -104,7 +144,8 @@ class ReportsDialog(QDialog):
                 filename += '.xlsx'
             
             try:
-                df = pd.DataFrame(self.current_bills)
+                export_rows = BillModel.get_report_bills_for_export(*self.last_range)
+                df = pd.DataFrame(export_rows)
                 # Select and rename columns for better report
                 cols = ['date_time', 'bill_number', 'customer_name', 'payment_method', 'grand_total']
                 df = df[cols]

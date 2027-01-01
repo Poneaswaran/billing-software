@@ -22,6 +22,9 @@ except ImportError:
 from app.utils.logger import error_logger, transaction_logger
 from app.utils.exceptions import PrinterError
 from app.models import SettingsModel
+from app.db import DB_PATH
+
+_LOGO_BYTES_CACHE = {}
 
 
 def get_windows_printers():
@@ -101,6 +104,11 @@ def get_escpos_logo_bytes(logo_path, chars_per_line=48):
     if not logo_path or not os.path.exists(logo_path):
         return b""
     try:
+        cache_key = (logo_path, os.path.getmtime(logo_path), chars_per_line)
+        cached = _LOGO_BYTES_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
         from PIL import Image
         from escpos.printer import Dummy
 
@@ -131,7 +139,11 @@ def get_escpos_logo_bytes(logo_path, chars_per_line=48):
 
         d = Dummy()
         d.image(canvas, impl='bitImageRaster')
-        return bytes(d.output)
+        result = bytes(d.output)
+        if len(_LOGO_BYTES_CACHE) > 8:
+            _LOGO_BYTES_CACHE.clear()
+        _LOGO_BYTES_CACHE[cache_key] = result
+        return result
     except Exception as e:
         error_logger.error(f"Failed to generate ESC/POS logo bytes: {e}")
         return b""
@@ -140,7 +152,7 @@ def get_escpos_logo_bytes(logo_path, chars_per_line=48):
 class PrinterManager:
     def __init__(self):
         self.printer = None
-        self.queue_file = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'data', 'print_queue.json')
+        self.queue_file = os.path.join(os.path.dirname(DB_PATH), 'print_queue.json')
         self._load_queue()
 
     def _load_queue(self):

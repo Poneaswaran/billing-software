@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import declarative_base, sessionmaker
 import os
 import sys
@@ -50,7 +50,26 @@ def get_db_path():
 
 DB_PATH = get_db_path()
 os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-engine = create_engine(f'sqlite:///{DB_PATH}', echo=False)
+engine = create_engine(
+    f'sqlite:///{DB_PATH}',
+    echo=False,
+    connect_args={'timeout': 10}
+)
+
+
+@event.listens_for(engine, 'connect')
+def _configure_sqlite_pragmas(dbapi_connection, _connection_record):
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute('PRAGMA journal_mode=WAL')
+        cursor.execute('PRAGMA synchronous=NORMAL')
+        cursor.execute('PRAGMA busy_timeout=5000')
+        cursor.execute('PRAGMA cache_size=-16000')
+        cursor.execute('PRAGMA temp_store=MEMORY')
+    finally:
+        cursor.close()
+
+
 Session = sessionmaker(bind=engine)
 
 def get_db():

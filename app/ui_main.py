@@ -199,8 +199,7 @@ class CustomerDebtBillsDialog(QDialog):
                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if reply == QMessageBox.StandardButton.Yes:
             bills = BillModel.get_customer_debt_bills(self.customer_id)
-            for bill in bills:
-                BillModel.mark_bill_as_paid(bill['id'])
+            BillModel.mark_bills_as_paid([bill['id'] for bill in bills])
             self.load_bills()
 
 
@@ -447,6 +446,10 @@ class MainWindow(QMainWindow):
         self.toypop_connected = False
         self.conn_checker = None
         self.daily_sync_worker = None
+        self._bills_sync_worker = None
+        self._manual_sync_worker = None
+        self._cloud_action_worker = None
+        self._processing_bill = False
         self.force_quit = False
         self.minimize_to_tray_on_close = SettingsModel.get_setting('minimize_to_tray', 'true').lower() == 'true'
         self.tray_icon = None
@@ -529,6 +532,7 @@ class MainWindow(QMainWindow):
         # Tab 2: Dashboard
         self.dashboard_tab = DashboardWidget()
         self.tabs.addTab(self.dashboard_tab, "Dashboard")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
 
         # Status Bar with Cloud Connection Badge
         status_bar = self.statusBar()
@@ -576,11 +580,18 @@ class MainWindow(QMainWindow):
         
         self.cust_search = QLineEdit()
         self.cust_search.setPlaceholderText("🔍 Search Customer (Name/Phone)... [F1]")
-        self.cust_completer = QCompleter()
+        self._cust_completer_model = QStringListModel([])
+        self._cust_suggestion_map = {}
+        self.cust_completer = QCompleter(self._cust_completer_model, self)
         self.cust_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self.cust_completer.setFilterMode(Qt.MatchFlag.MatchContains)
         self.cust_completer.activated.connect(self.on_customer_select)
         self.cust_search.setCompleter(self.cust_completer)
+        self._cust_search_timer = QTimer(self)
+        self._cust_search_timer.setSingleShot(True)
+        self._cust_search_timer.setInterval(150)
+        self._cust_search_timer.timeout.connect(self._refresh_customer_completer)
+        self.cust_search.textEdited.connect(self._on_cust_search_edited)
         self.cust_search.returnPressed.connect(self.search_customer)
         btn_add_cust = QPushButton("+ New")
         btn_add_cust.setToolTip("Add New Customer")
@@ -700,13 +711,13 @@ class MainWindow(QMainWindow):
         self.discount_input.setPlaceholderText("0 [F3]")
         self.discount_input.setFixedWidth(70)
         self.discount_input.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.discount_input.textChanged.connect(self.update_cart_table)
+        self.discount_input.textChanged.connect(self.recalculate_totals)
 
         self.discount_type = QComboBox()
         self.discount_type.addItems(["%", "₹"])
         self.discount_type.setFixedWidth(54)
         self.discount_type.setToolTip("Discount Mode: Percentage (%) or Amount in Rupees (₹)")
-        self.discount_type.currentIndexChanged.connect(self.update_cart_table)
+        self.discount_type.currentIndexChanged.connect(self.recalculate_totals)
 
         discount_box.addStretch()
         discount_box.addWidget(self.discount_input)
@@ -874,16 +885,62 @@ class MainWindow(QMainWindow):
             self.update_cart_table()
             show_info(self, "Resumed", "Bill resumed successfully.")
 
+    def _index_product(self, p):
+        if not hasattr(self, '_prod_by_id'):
+            self._prod_by_id = {}
+            self._prod_by_code = {}
+            self._prod_by_name = {}
+        self._prod_by_id[p['id']] = p
+        code = str(p.get('code') or '').strip().lower()
+        if code:
+            self._prod_by_code[code] = p
+        for alias in p.get('aliases', []):
+            al = str(alias or '').strip().lower()
+            if al:
+                self._prod_by_code[al] = p
+        name = str(p.get('name') or '').strip().lower()
+        if name and name not in self._prod_by_name:
+            self._prod_by_name[name] = p
+
     def load_products(self):
         self.products = ProductModel.get_all_products()
+        self._prod_by_id = {}
+        self._prod_by_code = {}
+        self._prod_by_name = {}
+        for p in self.products:
+            self._index_product(p)
         if hasattr(self, 'prod_search'):
             self.prod_search.set_products(self.products)
 
     def load_customers(self):
-        self.customers = CustomerModel.get_all_customers()
-        names = [f"{c['name']} ({c['phone']})" for c in self.customers]
-        model = QStringListModel(names)
-        self.cust_completer.setModel(model)
+        # Scalable lazy customer lookup: never load 20,000+ customers into memory/completer upfront.
+        self.customers = []
+        if hasattr(self, '_cust_suggestion_map'):
+            self._cust_suggestion_map.clear()
+        if hasattr(self, '_cust_completer_model'):
+            self._cust_completer_model.setStringList([])
+
+    def _on_cust_search_edited(self, text):
+        if len(text.strip()) < 2:
+            if hasattr(self, '_cust_completer_model'):
+                self._cust_completer_model.setStringList([])
+            return
+        self._cust_search_timer.start()
+
+    def _refresh_customer_completer(self):
+        query = self.cust_search.text().strip()
+        if len(query) < 2:
+            return
+        matches = CustomerModel.search_customer(query, limit=25)
+        self._cust_suggestion_map = {}
+        names = []
+        for c in matches:
+            label = f"{c['name']} ({c['phone']})"
+            self._cust_suggestion_map[label] = c
+            names.append(label)
+        self._cust_completer_model.setStringList(names)
+        if names and self.cust_search.hasFocus():
+            self.cust_completer.complete()
 
     def load_recent_bills(self):
         self.recent_list.clear()
@@ -925,7 +982,7 @@ class MainWindow(QMainWindow):
 
         # Load Customer
         if bill_data.get('customer_id'):
-            cust = next((c for c in self.customers if c['id'] == bill_data['customer_id']), None)
+            cust = CustomerModel.get_customer_by_id(bill_data['customer_id'])
             if cust:
                 self.current_customer = cust
             else:
@@ -970,20 +1027,11 @@ class MainWindow(QMainWindow):
             self.clear_cart()
 
     def search_customer(self):
-        query = self.cust_search.text()
-        # Try to find in loaded customers first
-        for c in self.customers:
-            if query.lower() in c['name'].lower() or query in c['phone']:
-                self.current_customer = c
-                self.lbl_cust.setText(f"{c['name']} ({c['phone']})")
-                self.cust_search.clear()
-                # Auto focus product search after resolving customer
-                self.prod_search.setFocus()
-                return
-
-        customers = CustomerModel.search_customer(query)
+        query = self.cust_search.text().strip()
+        if not query:
+            return
+        customers = CustomerModel.search_customer(query, limit=1)
         if customers:
-            # Simple selection: take first
             c = customers[0]
             self.current_customer = c
             self.lbl_cust.setText(f"{c['name']} ({c['phone']})")
@@ -993,16 +1041,15 @@ class MainWindow(QMainWindow):
             show_info(self, "Not Found", "Customer not found.")
 
     def on_customer_select(self, text):
-        # Extract phone from "Name (Phone)"
-        if '(' in text and text.endswith(')'):
-            phone = text.split('(')[-1][:-1]
-            for c in self.customers:
-                if c['phone'] == phone:
-                    self.current_customer = c
-                    self.lbl_cust.setText(f"{c['name']} ({c['phone']})")
-                    self.cust_search.clear()
-                    self.prod_search.setFocus()
-                    break
+        c = getattr(self, '_cust_suggestion_map', {}).get(text)
+        if not c and '(' in text and text.endswith(')'):
+            phone = text.split('(')[-1][:-1].strip()
+            c = CustomerModel.get_customer_by_phone(phone)
+        if c:
+            self.current_customer = c
+            self.lbl_cust.setText(f"{c['name']} ({c['phone']})")
+            self.cust_search.clear()
+            self.prod_search.setFocus()
 
     def add_customer(self):
         dlg = ManageCustomersDialog(self)
@@ -1059,20 +1106,20 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-        # 2. Try exact match in loaded products list (code, barcode, aliases, or name)
+        # 2. O(1) exact match in indexed lookup maps (code, barcode, aliases, or name)
         t_lower = text.lower()
-        for p in self.products:
-            p_code = str(p.get('code', '')).lower()
-            p_name = str(p.get('name', '')).lower()
-            p_aliases = [str(a).lower() for a in p.get('aliases', [])]
-            if p_code == t_lower or p_name == t_lower or t_lower in p_aliases:
-                self.add_to_cart(p)
+        by_code = getattr(self, '_prod_by_code', None)
+        by_name = getattr(self, '_prod_by_name', None)
+        if isinstance(by_code, dict) and isinstance(by_name, dict):
+            exact = by_code.get(t_lower) or by_name.get(t_lower)
+            if exact:
+                self.add_to_cart(exact)
                 self.prod_search.clear()
                 self.qty_input.setText("1")
                 self.prod_search.setFocus()
                 return
 
-        # 3. Fallback: partial match in name or code
+        # 3. Fallback: partial match in loaded products list (only checks if not found via O(1) exact)
         for p in self.products:
             p_code = str(p.get('code', '')).lower()
             p_name = str(p.get('name', '')).lower()
@@ -1087,13 +1134,22 @@ class MainWindow(QMainWindow):
         try:
             product = ProductModel.add_manual_product(text)
             self.add_to_cart(product)
-            self.load_products()
+            if isinstance(self.products, list) and not any(x.get('id') == product.get('id') for x in self.products):
+                self.products.append(product)
+                if isinstance(by_code, dict):
+                    self._index_product(product)
+                if hasattr(self, 'prod_search') and hasattr(self.prod_search, 'popup'):
+                    self.prod_search.popup.add_product(product)
             self.prod_search.clear()
             self.qty_input.setText("1")
             self.prod_search.setFocus()
             self.queue_manual_item_sync()
         except Exception as exc:
             show_error(self, "Unable to add item", str(exc))
+
+    def _on_tab_changed(self, index):
+        if index == 1 and hasattr(self, 'dashboard_tab'):
+            self.dashboard_tab.load_data()
 
     def queue_manual_item_sync(self):
         from app.sync import SyncWorker
@@ -1107,6 +1163,24 @@ class MainWindow(QMainWindow):
         self._manual_sync_worker = SyncWorker(mode="manual", parent=self)
         self._manual_sync_worker.start()
 
+    def queue_bills_sync(self):
+        """Triggers non-blocking background upload of pending bills (one worker at a time)."""
+        from app.sync import SyncWorker
+        if getattr(self, '_bills_sync_worker', None) and self._bills_sync_worker.isRunning():
+            return
+        worker = SyncWorker(mode="bills", parent=self)
+        worker.finished.connect(self._on_background_bills_sync_finished)
+        self._bills_sync_worker = worker
+        worker.start()
+
+    def _on_background_bills_sync_finished(self, res: dict):
+        synced = res.get("synced_bills", 0)
+        pending = res.get("pending") or 0
+        if synced > 0 and hasattr(self, 'statusBar'):
+            self.statusBar().showMessage(f"☁️ Synced {synced} bill(s) to ToyPop Cloud", 4000)
+        if pending > 0 and not res.get("offline") and not getattr(self, 'force_quit', False):
+            QTimer.singleShot(500, self.queue_bills_sync)
+
     def on_cart_item_clicked(self, item):
         pass
 
@@ -1116,7 +1190,8 @@ class MainWindow(QMainWindow):
         if row < len(self.cart):
             cart_item = self.cart[row]
             prod_id = cart_item.get('product_id')
-            p = next((x for x in self.products if x['id'] == prod_id), None)
+            by_id = getattr(self, '_prod_by_id', None)
+            p = by_id.get(prod_id) if isinstance(by_id, dict) else next((x for x in self.products if x['id'] == prod_id), None)
             if p and p.get('image_url') and self.toypop_connected:
                 from app.ui_image_preview import ProductImageDialog
                 from app.image_loader import ImageLoader
@@ -1160,12 +1235,12 @@ class MainWindow(QMainWindow):
         if success:
             self.load_products()
             is_first = res.get("is_first_time", False)
-            synced = res.get("synced", 0)
-            created = res.get("created", 0)
+            upserted = res.get("upserted", res.get("synced", 0))
+            removed = res.get("removed", 0)
             if is_first:
-                msg = f"✓ Initial setup complete: {created} products downloaded from ToyPop Cloud!"
+                msg = f"✓ Initial setup complete: {upserted} products downloaded from ToyPop Cloud!"
             else:
-                msg = f"✓ Daily catalog update complete: {synced} updated, {created} new products"
+                msg = f"✓ Daily catalog update complete: {upserted} synced, {removed} removed"
             self.statusBar().showMessage(msg, 6000)
 
     def init_tray_icon(self):
@@ -1250,7 +1325,11 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'daily_sync_worker') and self.daily_sync_worker and self.daily_sync_worker.isRunning():
             self.daily_sync_worker.wait(1000)
         if getattr(self, '_manual_sync_worker', None) and self._manual_sync_worker.isRunning():
-            self._manual_sync_worker.wait()
+            self._manual_sync_worker.wait(1500)
+        if getattr(self, '_bills_sync_worker', None) and self._bills_sync_worker.isRunning():
+            self._bills_sync_worker.wait(1500)
+        if getattr(self, '_cloud_action_worker', None) and self._cloud_action_worker.isRunning():
+            self._cloud_action_worker.wait(1500)
         super().closeEvent(event)
 
     def add_to_cart(self, product):
@@ -1281,66 +1360,85 @@ class MainWindow(QMainWindow):
 
     def update_cart_table(self):
         self.table.blockSignals(True)
-        self.table.setRowCount(len(self.cart))
+        self.table.setUpdatesEnabled(False)
         subtotal = 0
         line_discounts = 0
-        for row, item in enumerate(self.cart):
+        try:
+            self.table.setRowCount(len(self.cart))
+            for row, item in enumerate(self.cart):
+                gross = round(item['quantity'] * item['price'], 2)
+                item['discount_amount'] = min(max(0, item.get('discount_amount', 0)), max(0, gross))
+                item['total'] = round(gross - item['discount_amount'], 2)
+                line_discounts += item['discount_amount']
+                # Product Name (Read-only)
+                name_item = QTableWidgetItem(item['product_name'])
+                name_item.setFlags(name_item.flags() ^ Qt.ItemFlag.ItemIsEditable)
+                self.table.setItem(row, 0, name_item)
+                
+                # Qty (Editable)
+                self.table.setItem(row, 1, QTableWidgetItem(str(item['quantity'])))
+                
+                # Unit (Editable - ideally ComboBox but text for now)
+                self.table.setItem(row, 2, QTableWidgetItem(item['unit']))
+                
+                # Price (Editable)
+                self.table.setItem(row, 3, QTableWidgetItem(f"{item['price']:.2f}"))
+                
+                self.table.setItem(row, 4, QTableWidgetItem(f"{item['discount_amount']:.2f}"))
+                self.table.item(row, 4).setToolTip("Row discount in rupees or a percentage such as 10%")
+                # Total (Read-only)
+                total_item = QTableWidgetItem(f"₹{item['total']:.2f}")
+                total_item.setFlags(total_item.flags() ^ Qt.ItemFlag.ItemIsEditable)
+                self.table.setItem(row, 5, total_item)
+
+                # Delete Action Button with Trash Icon
+                btn_del = QPushButton()
+                btn_del.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_TrashIcon))
+                btn_del.setToolTip(f"Remove {item['product_name']} from cart")
+                btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn_del.setFixedSize(32, 28)
+                btn_del.setStyleSheet("""
+                    QPushButton {
+                        background-color: rgba(231, 76, 60, 0.15);
+                        border: 1px solid #e74c3c;
+                        border-radius: 4px;
+                        padding: 2px;
+                    }
+                    QPushButton:hover {
+                        background-color: #e74c3c;
+                    }
+                    QPushButton:pressed {
+                        background-color: #c0392b;
+                    }
+                """)
+                btn_del.clicked.connect(lambda _, it=item: self.remove_cart_item(it))
+
+                container = QWidget()
+                cell_layout = QHBoxLayout(container)
+                cell_layout.setContentsMargins(0, 0, 0, 0)
+                cell_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                cell_layout.addWidget(btn_del)
+                self.table.setCellWidget(row, 6, container)
+                
+                subtotal += gross
+        finally:
+            self.table.setUpdatesEnabled(True)
+            self.table.blockSignals(False)
+
+        self._update_totals_labels(subtotal, line_discounts)
+
+    def recalculate_totals(self):
+        """Recalculates totals without rebuilding cart table row widgets."""
+        subtotal = 0.0
+        line_discounts = 0.0
+        for item in self.cart:
             gross = round(item['quantity'] * item['price'], 2)
-            item['discount_amount'] = min(max(0, item.get('discount_amount', 0)), max(0, gross))
-            item['total'] = round(gross - item['discount_amount'], 2)
-            line_discounts += item['discount_amount']
-            # Product Name (Read-only)
-            name_item = QTableWidgetItem(item['product_name'])
-            name_item.setFlags(name_item.flags() ^ Qt.ItemFlag.ItemIsEditable)
-            self.table.setItem(row, 0, name_item)
-            
-            # Qty (Editable)
-            self.table.setItem(row, 1, QTableWidgetItem(str(item['quantity'])))
-            
-            # Unit (Editable - ideally ComboBox but text for now)
-            self.table.setItem(row, 2, QTableWidgetItem(item['unit']))
-            
-            # Price (Editable)
-            self.table.setItem(row, 3, QTableWidgetItem(f"{item['price']:.2f}"))
-            
-            self.table.setItem(row, 4, QTableWidgetItem(f"{item['discount_amount']:.2f}"))
-            self.table.item(row, 4).setToolTip("Row discount in rupees or a percentage such as 10%")
-            # Total (Read-only)
-            total_item = QTableWidgetItem(f"₹{item['total']:.2f}")
-            total_item.setFlags(total_item.flags() ^ Qt.ItemFlag.ItemIsEditable)
-            self.table.setItem(row, 5, total_item)
-
-            # Delete Action Button with Trash Icon
-            btn_del = QPushButton()
-            btn_del.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_TrashIcon))
-            btn_del.setToolTip(f"Remove {item['product_name']} from cart")
-            btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_del.setFixedSize(32, 28)
-            btn_del.setStyleSheet("""
-                QPushButton {
-                    background-color: rgba(231, 76, 60, 0.15);
-                    border: 1px solid #e74c3c;
-                    border-radius: 4px;
-                    padding: 2px;
-                }
-                QPushButton:hover {
-                    background-color: #e74c3c;
-                }
-                QPushButton:pressed {
-                    background-color: #c0392b;
-                }
-            """)
-            btn_del.clicked.connect(lambda _, it=item: self.remove_cart_item(it))
-
-            container = QWidget()
-            cell_layout = QHBoxLayout(container)
-            cell_layout.setContentsMargins(0, 0, 0, 0)
-            cell_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            cell_layout.addWidget(btn_del)
-            self.table.setCellWidget(row, 6, container)
-            
+            disc = min(max(0, item.get('discount_amount', 0)), max(0, gross))
             subtotal += gross
-        
+            line_discounts += disc
+        self._update_totals_labels(subtotal, line_discounts)
+
+    def _update_totals_labels(self, subtotal, line_discounts):
         self.lbl_subtotal.setText(f"₹{subtotal:.2f}")
         
         # Calculate Discount (Percentage or Fixed Number in Rupees)
@@ -1378,7 +1476,6 @@ class MainWindow(QMainWindow):
         
         grand_total = max(0.0, subtotal - discount_amount)
         self.lbl_grand_total.setText(f"₹{grand_total:.2f}")
-        self.table.blockSignals(False)
 
     def on_cart_item_changed(self, row, column):
         try:
@@ -1431,58 +1528,61 @@ class MainWindow(QMainWindow):
         self.update_cart_table()
 
     def process_bill(self):
+        if getattr(self, '_processing_bill', False):
+            return
         if not self.cart:
             show_error(self, "Empty Cart", "Add items to cart first.")
             return
 
-        grand_total = float(self.lbl_grand_total.text().replace('₹', ''))
-        dlg = PaymentDialog(self, grand_total)
-        if dlg.exec():
-            is_updating = bool(getattr(self, 'editing_bill_id', None))
-            bill_number = self.editing_bill_number if is_updating else generate_bill_number()
+        self._processing_bill = True
+        try:
+            grand_total = float(self.lbl_grand_total.text().replace('₹', ''))
+            dlg = PaymentDialog(self, grand_total)
+            if dlg.exec():
+                is_updating = bool(getattr(self, 'editing_bill_id', None))
+                bill_number = self.editing_bill_number if is_updating else generate_bill_number()
 
-            bill_data = {
-                'bill_number': bill_number,
-                'customer_id': self.current_customer['id'] if self.current_customer else None,
-                'subtotal': float(self.lbl_subtotal.text().replace('₹', '')),
-                'grand_total': grand_total,
-                'discount_amount': float(self.lbl_discount_amt.text().replace('₹', '')),
-                'payment_method': dlg.payment_method,
-                'customer_name': self.current_customer['name'] if self.current_customer else "Walk-in Customer",
-                'customer_phone': self.current_customer['phone'] if self.current_customer else "",
-                'date_time': datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            }
-            
-            try:
-                # Save to DB (update existing bill or create new bill)
-                if is_updating:
-                    BillModel.update_bill(self.editing_bill_id, bill_data, self.cart)
-                    bill_data['date_time'] = BillModel.get_bill_by_id(self.editing_bill_id)['date_time']
-                    self.editing_bill_id = None
-                    self.editing_bill_number = None
-                    if hasattr(self, 'banner_editing'):
-                        self.banner_editing.setVisible(False)
-                    if hasattr(self, 'btn_print'):
-                        self.btn_print.setText("Complete & Print (F12)")
-                else:
-                    BillModel.create_bill(bill_data, self.cart)
+                bill_data = {
+                    'bill_number': bill_number,
+                    'customer_id': self.current_customer['id'] if self.current_customer else None,
+                    'subtotal': float(self.lbl_subtotal.text().replace('₹', '')),
+                    'grand_total': grand_total,
+                    'discount_amount': float(self.lbl_discount_amt.text().replace('₹', '')),
+                    'payment_method': dlg.payment_method,
+                    'customer_name': self.current_customer['name'] if self.current_customer else "Walk-in Customer",
+                    'customer_phone': self.current_customer['phone'] if self.current_customer else "",
+                    'date_time': datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                }
                 
-                # Show Preview & Print
-                preview_dlg = BillPreviewDialog(self, bill_data, self.cart, self.printer_manager)
-                preview_dlg.exec()
-
-                self.clear_cart()
-                self.load_recent_bills()
-
-                # Trigger non-blocking cloud sync if connection available
                 try:
-                    from app.sync import ToyPopSyncClient
-                    client = ToyPopSyncClient()
-                    client.sync_pending_bills()
-                except Exception:
-                    pass  # Offline immunity: bill is safely persisted in local SQLite
-            except Exception as e:
-                show_error(self, "Error", f"Failed to process bill: {e}")
+                    # Save to DB (update existing bill or create new bill)
+                    if is_updating:
+                        BillModel.update_bill(self.editing_bill_id, bill_data, self.cart)
+                        updated = BillModel.get_bill_by_id(self.editing_bill_id)
+                        if updated:
+                            bill_data['date_time'] = updated['date_time']
+                        self.editing_bill_id = None
+                        self.editing_bill_number = None
+                        if hasattr(self, 'banner_editing'):
+                            self.banner_editing.setVisible(False)
+                        if hasattr(self, 'btn_print'):
+                            self.btn_print.setText("Complete & Print (F12)")
+                    else:
+                        BillModel.create_bill(bill_data, self.cart)
+                    
+                    # Show Preview & Print
+                    preview_dlg = BillPreviewDialog(self, bill_data, self.cart, self.printer_manager)
+                    preview_dlg.exec()
+
+                    self.clear_cart()
+                    self.load_recent_bills()
+
+                    # Trigger non-blocking background cloud sync (never freezes UI)
+                    self.queue_bills_sync()
+                except Exception as e:
+                    show_error(self, "Error", f"Failed to process bill: {e}")
+        finally:
+            self._processing_bill = False
 
     def open_settings(self):
         dlg = SettingsDialog(self)
@@ -1519,77 +1619,95 @@ class MainWindow(QMainWindow):
         ManageProductsDialog(self).exec()
         self.load_products()
 
+    def _start_cloud_action(self, mode, status_msg, on_success, on_error_title):
+        from app.sync import SyncWorker
+        if getattr(self, '_cloud_action_worker', None) and self._cloud_action_worker.isRunning():
+            self.statusBar().showMessage("Cloud sync already in progress...", 3000)
+            return
+        self.statusBar().showMessage(status_msg)
+        worker = SyncWorker(mode=mode, parent=self)
+        worker.finished.connect(on_success)
+        worker.error.connect(lambda err: self._on_cloud_action_error(on_error_title, err))
+        self._cloud_action_worker = worker
+        worker.start()
+
+    def _on_cloud_action_error(self, title, err):
+        self.statusBar().showMessage(f"✗ {title}", 5000)
+        QMessageBox.warning(self, title, str(err))
+
     def test_cloud_handshake(self):
-        from app.sync import ToyPopSyncClient
-        client = ToyPopSyncClient()
-        res = client.bootstrap()
-        if res.get("success"):
-            store = res["data"].get("store", {})
-            self.check_toypop_connection()
-            QMessageBox.information(
-                self,
-                "Cloud Connected",
-                f"Connected to ToyPop Cloud!\n\nStore: {store.get('name')}\nGSTIN: {store.get('gstin')}\nServer Time: {res['data'].get('serverTime')}"
-            )
-        else:
-            self.check_toypop_connection()
-            QMessageBox.warning(
-                self,
-                "Connection Failed",
-                f"Could not connect to ToyPop Cloud:\n{res.get('error')}"
-            )
+        self._start_cloud_action(
+            "bootstrap",
+            "Testing ToyPop Cloud connection...",
+            self._on_bootstrap_done,
+            "Connection Failed",
+        )
+
+    def _on_bootstrap_done(self, res):
+        store = res.get("data", {}).get("store", {})
+        self.check_toypop_connection()
+        QMessageBox.information(
+            self,
+            "Cloud Connected",
+            f"Connected to ToyPop Cloud!\n\nStore: {store.get('name')}\nGSTIN: {store.get('gstin')}\nServer Time: {res.get('data', {}).get('serverTime')}"
+        )
 
     def trigger_catalog_sync(self):
-        from app.sync import ToyPopSyncClient
-        client = ToyPopSyncClient()
-        self.statusBar().showMessage("Downloading updated product catalog from ToyPop Cloud...")
-        res = client.sync_catalog(limit=250)
-        if res.get("success"):
-            self.load_products()
-            self.check_toypop_connection()
-            self.statusBar().showMessage(f"✓ Catalog updated: {res.get('synced')} updated, {res.get('created')} new products", 5000)
-            QMessageBox.information(
-                self,
-                "Catalog Synced",
-                f"Product catalog updated from cloud!\n\nUpdated: {res.get('synced')}\nNew Products: {res.get('created')}\nTotal in batch: {res.get('total')}"
-            )
-        else:
-            self.statusBar().showMessage("✗ Catalog sync failed", 5000)
-            QMessageBox.warning(self, "Sync Error", f"Catalog sync failed:\n{res.get('error')}")
+        self._start_cloud_action(
+            "catalog",
+            "Downloading updated product catalog from ToyPop Cloud...",
+            self._on_catalog_sync_done,
+            "Sync Error",
+        )
+
+    def _on_catalog_sync_done(self, res):
+        self.load_products()
+        self.check_toypop_connection()
+        upserted = res.get('upserted', res.get('synced', 0))
+        removed = res.get('removed', 0)
+        self.statusBar().showMessage(f"✓ Catalog updated: {upserted} synced, {removed} removed", 5000)
+        QMessageBox.information(
+            self,
+            "Catalog Synced",
+            f"Product catalog updated from cloud!\n\nSynced: {upserted}\nRemoved: {removed}"
+        )
 
     def trigger_bills_sync(self):
-        from app.sync import ToyPopSyncClient
-        client = ToyPopSyncClient()
-        self.statusBar().showMessage("Uploading pending bills to ToyPop Cloud...")
-        res = client.sync_pending_bills()
-        if res.get("success"):
-            synced = res.get("synced_bills", 0)
-            self.statusBar().showMessage(f"✓ Uploaded {synced} bills to cloud", 5000)
-            QMessageBox.information(
-                self,
-                "Bills Synchronized",
-                f"Offline retail bills uploaded to cloud!\n\nUploaded: {synced}\nRemaining: {res.get('pending', 0)}"
-            )
-        else:
-            self.statusBar().showMessage("✗ Bill upload encountered errors", 5000)
-            errs = "\n".join(res.get("errors", ["Unknown error"]))
-            QMessageBox.warning(self, "Upload Issue", f"Some bills failed to sync:\n{errs}")
+        self._start_cloud_action(
+            "bills_all",
+            "Uploading pending bills to ToyPop Cloud...",
+            self._on_bills_sync_done,
+            "Upload Issue",
+        )
+
+    def _on_bills_sync_done(self, res):
+        synced = res.get("synced_bills", 0)
+        pending = res.get("pending", 0)
+        self.statusBar().showMessage(f"✓ Uploaded {synced} bills to cloud", 5000)
+        QMessageBox.information(
+            self,
+            "Bills Synchronized",
+            f"Offline retail bills uploaded to cloud!\n\nUploaded: {synced}\nRemaining: {pending}"
+        )
 
     def trigger_full_cloud_sync(self):
-        from app.sync import ToyPopSyncClient
-        client = ToyPopSyncClient()
-        self.statusBar().showMessage("Performing full ToyPop Cloud synchronization...")
-        res = client.full_sync()
-        if res.get("success"):
-            self.load_products()
-            cat = res.get("catalog", {})
-            bills = res.get("bills", {})
-            self.statusBar().showMessage(f"✓ Full sync completed: {cat.get('synced', 0)} prods updated, {bills.get('synced_bills', 0)} bills uploaded", 6000)
-            QMessageBox.information(
-                self,
-                "Sync Complete",
-                f"Full synchronization completed!\n\nCatalog: {cat.get('synced', 0)} updated, {cat.get('created', 0)} new\nBills Uploaded: {bills.get('synced_bills', 0)}"
-            )
-        else:
-            self.statusBar().showMessage("✗ Synchronization error", 5000)
-            QMessageBox.warning(self, "Sync Warning", "One or more sync steps encountered issues. Check settings and network.")
+        self._start_cloud_action(
+            "full",
+            "Performing full ToyPop Cloud synchronization...",
+            self._on_full_sync_done,
+            "Sync Warning",
+        )
+
+    def _on_full_sync_done(self, res):
+        self.load_products()
+        cat = res.get("catalog", {})
+        bills = res.get("bills", {})
+        upserted = cat.get('upserted', cat.get('synced', 0))
+        removed = cat.get('removed', 0)
+        uploaded = bills.get('synced_bills', 0)
+        self.statusBar().showMessage(f"✓ Full sync completed: {upserted} prods synced, {uploaded} bills uploaded", 6000)
+        QMessageBox.information(
+            self,
+            "Sync Complete",
+            f"Full synchronization completed!\n\nCatalog: {upserted} synced, {removed} removed\nBills Uploaded: {uploaded}"
+        )

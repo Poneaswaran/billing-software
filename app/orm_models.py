@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, ForeignKey, DateTime, Text
+from sqlalchemy import Column, Integer, String, Float, ForeignKey, DateTime, Text, Index
 from sqlalchemy.orm import relationship
 from app.db import Base
 from datetime import datetime
@@ -8,8 +8,8 @@ class Product(Base):
     __tablename__ = 'products'
     
     id = Column(Integer, primary_key=True)
-    name = Column(String, nullable=False)
-    code = Column(String)
+    name = Column(String, nullable=False, index=True)
+    code = Column(String, index=True)
     base_unit = Column(String, nullable=False)
     price_per_unit = Column(Float, nullable=False)
     category = Column(String)
@@ -43,7 +43,7 @@ class Customer(Base):
     __tablename__ = 'customers'
     
     id = Column(Integer, primary_key=True)
-    name = Column(String, nullable=False)
+    name = Column(String, nullable=False, index=True)
     phone = Column(String, unique=True)
     address = Column(String)
     sync_id = Column(String, default=lambda: f"pos_customer_{uuid4().hex}")
@@ -63,18 +63,24 @@ class Customer(Base):
 
 class Bill(Base):
     __tablename__ = 'bills'
+    __table_args__ = (
+        Index('idx_bills_status_synced', 'status', 'synced'),
+        Index('idx_bills_status_date', 'status', 'date_time'),
+        Index('idx_bills_payment_status', 'payment_method', 'status'),
+        Index('idx_bills_status_date_pay_total', 'status', 'date_time', 'payment_method', 'grand_total'),
+    )
     
     id = Column(Integer, primary_key=True)
     bill_number = Column(String, unique=True, nullable=False)
-    customer_id = Column(Integer, ForeignKey('customers.id'), nullable=True)
-    date_time = Column(String, nullable=False) # Keeping as string to match existing format
+    customer_id = Column(Integer, ForeignKey('customers.id'), nullable=True, index=True)
+    date_time = Column(String, nullable=False, index=True) # Keeping as string to match existing format
     subtotal = Column(Float, nullable=False)
     tax_percent = Column(Float, default=0)
     tax_amount = Column(Float, default=0)
     discount_amount = Column(Float, default=0)
     grand_total = Column(Float, nullable=False)
-    payment_method = Column(String)
-    status = Column(String, default='PAID')
+    payment_method = Column(String, index=True)
+    status = Column(String, default='PAID', index=True)
     synced = Column(Integer, default=0, index=True)
     cloud_order_id = Column(String, nullable=True)
     local_bill_id = Column(String, nullable=True)
@@ -106,10 +112,13 @@ class Bill(Base):
 
 class BillItem(Base):
     __tablename__ = 'bill_items'
+    __table_args__ = (
+        Index('idx_bill_items_bill_prod_qty', 'bill_id', 'product_name', 'quantity'),
+    )
     
     id = Column(Integer, primary_key=True)
-    bill_id = Column(Integer, ForeignKey('bills.id'), nullable=False)
-    product_id = Column(Integer, ForeignKey('products.id'), nullable=False)
+    bill_id = Column(Integer, ForeignKey('bills.id'), nullable=False, index=True)
+    product_id = Column(Integer, ForeignKey('products.id'), nullable=False, index=True)
     product_name = Column(String, nullable=False)
     quantity = Column(Float, nullable=False)
     unit = Column(String, nullable=False)

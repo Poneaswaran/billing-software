@@ -531,11 +531,13 @@ class SettingsDialog(QDialog):
         QApplication.processEvents()
         res = client.sync_catalog(limit=250)
         if res.get("success"):
-            self.lbl_cloud_status.setText(f"✓ Synced {res.get('synced')} updated, {res.get('created')} new products!")
+            upserted = res.get('upserted', res.get('synced', 0))
+            removed = res.get('removed', 0)
+            self.lbl_cloud_status.setText(f"✓ Synced {upserted} products ({removed} removed)!")
             QMessageBox.information(
                 self,
                 "Catalog Synced",
-                f"Successfully downloaded product catalog!\n\nUpdated: {res.get('synced')}\nNew Products: {res.get('created')}\nTotal in batch: {res.get('total')}"
+                f"Successfully downloaded product catalog!\n\nSynced: {upserted}\nRemoved: {removed}"
             )
         else:
             self.lbl_cloud_status.setText("✗ Catalog sync failed")

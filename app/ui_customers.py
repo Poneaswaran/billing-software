@@ -1,8 +1,8 @@
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
-    QLineEdit, QPushButton, QHeaderView, QMessageBox, QFormLayout
+    QLineEdit, QPushButton, QHeaderView, QMessageBox, QFormLayout, QLabel
 )
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from app.models import CustomerModel
 from app.ui_error_handler import show_error, show_info
 
@@ -64,11 +64,20 @@ class CustomerDialog(QDialog):
             parent = parent.parent()
 
 class ManageCustomersDialog(QDialog):
+    PAGE_SIZE = 200
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Manage Customers")
         self.resize(800, 600)
         self.selected_customer = None # To return if needed
+        self.customers = []
+        self.current_page = 0
+        self.total_customers = 0
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(150)
+        self._search_timer.timeout.connect(self._run_search)
         self.init_ui()
         self.load_customers()
 
@@ -111,7 +120,18 @@ class ManageCustomersDialog(QDialog):
         btn_delete.setObjectName("dangerBtn")
         btn_delete.clicked.connect(self.delete_customer)
         
+        self.btn_prev = QPushButton("◀")
+        self.btn_prev.setFixedWidth(36)
+        self.btn_prev.clicked.connect(self.prev_page)
+        self.lbl_page = QLabel("0 customers")
+        self.btn_next = QPushButton("▶")
+        self.btn_next.setFixedWidth(36)
+        self.btn_next.clicked.connect(self.next_page)
+
         action_layout.addWidget(btn_select)
+        action_layout.addWidget(self.btn_prev)
+        action_layout.addWidget(self.lbl_page)
+        action_layout.addWidget(self.btn_next)
         action_layout.addStretch()
         action_layout.addWidget(btn_edit)
         action_layout.addWidget(btn_delete)
@@ -120,21 +140,49 @@ class ManageCustomersDialog(QDialog):
         self.setLayout(layout)
 
     def load_customers(self):
-        self.customers = CustomerModel.get_all_customers()
+        query = self.search_bar.text().strip() if hasattr(self, 'search_bar') else ""
+        offset = self.current_page * self.PAGE_SIZE
+        self.customers, self.total_customers = CustomerModel.search_customers_paginated(
+            query=query, limit=self.PAGE_SIZE, offset=offset
+        )
         self.update_table(self.customers)
+        if self.total_customers == 0:
+            self.lbl_page.setText("0 customers")
+        else:
+            start = offset + 1
+            end = min(offset + len(self.customers), self.total_customers)
+            self.lbl_page.setText(f"{start}–{end} of {self.total_customers}")
+        self.btn_prev.setEnabled(self.current_page > 0)
+        self.btn_next.setEnabled((offset + self.PAGE_SIZE) < self.total_customers)
 
     def search_customers(self):
-        query = self.search_bar.text().lower()
-        filtered = [c for c in self.customers if query in c['name'].lower() or query in c['phone']]
-        self.update_table(filtered)
+        self._search_timer.start()
+
+    def _run_search(self):
+        self.current_page = 0
+        self.load_customers()
+
+    def prev_page(self):
+        if self.current_page > 0:
+            self.current_page -= 1
+            self.load_customers()
+
+    def next_page(self):
+        if (self.current_page + 1) * self.PAGE_SIZE < self.total_customers:
+            self.current_page += 1
+            self.load_customers()
 
     def update_table(self, customers):
-        self.table.setRowCount(len(customers))
-        for row, c in enumerate(customers):
-            self.table.setItem(row, 0, QTableWidgetItem(str(c['id'])))
-            self.table.setItem(row, 1, QTableWidgetItem(c['name']))
-            self.table.setItem(row, 2, QTableWidgetItem(c['phone']))
-            self.table.setItem(row, 3, QTableWidgetItem(c['address']))
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(len(customers))
+            for row, c in enumerate(customers):
+                self.table.setItem(row, 0, QTableWidgetItem(str(c['id'])))
+                self.table.setItem(row, 1, QTableWidgetItem(c['name']))
+                self.table.setItem(row, 2, QTableWidgetItem(c['phone']))
+                self.table.setItem(row, 3, QTableWidgetItem(c['address']))
+        finally:
+            self.table.setUpdatesEnabled(True)
 
     def add_customer(self):
         dlg = CustomerDialog(self)

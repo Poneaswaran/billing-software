@@ -78,12 +78,9 @@ class ImageLoader(QObject):
         if not url:
             return None
 
-        # Check memory cache first
+        # Check memory cache first (caller uses the returned pixmap directly)
         if url in self.memory_cache:
-            pixmap = self.memory_cache[url]
-            # Emit asynchronously on next loop so caller can connect signals if needed
-            self.image_ready.emit(url, pixmap)
-            return pixmap
+            return self.memory_cache[url]
 
         # Check disk cache
         cache_path = self._get_cache_path(url)
@@ -91,7 +88,6 @@ class ImageLoader(QObject):
             pixmap = QPixmap(cache_path)
             if not pixmap.isNull():
                 self.memory_cache[url] = pixmap
-                self.image_ready.emit(url, pixmap)
                 return pixmap
 
         # If already downloading, wait for worker

@@ -10,8 +10,8 @@ from app.models import BillModel
 class DashboardWidget(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._loaded = False
         self.init_ui()
-        self.load_data()
 
     def init_ui(self):
         layout = QVBoxLayout()
@@ -54,12 +54,13 @@ class DashboardWidget(QWidget):
         self.setLayout(layout)
 
     def load_data(self):
+        self._loaded = True
         range_map = {0: 7, 1: 30, 2: 90}
         days = range_map.get(self.days_combo.currentIndex(), 7)
         
         sales_data = BillModel.get_sales_trends(days)
-        top_products = BillModel.get_top_selling_products()
-        payment_stats = BillModel.get_payment_method_stats()
+        top_products = BillModel.get_top_selling_products(days=days)
+        payment_stats = BillModel.get_payment_method_stats(days=days)
 
         self.plot_sales(sales_data)
         self.plot_top_products(top_products)

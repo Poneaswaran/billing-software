@@ -98,6 +98,10 @@ class ProductDropdownItemWidget(QWidget):
     def _on_image_loaded(self, url: str, pixmap: QPixmap):
         if self.product.get('image_url') == url:
             self._set_pixmap(pixmap)
+            try:
+                self.loader.image_ready.disconnect(self._on_image_loaded)
+            except (TypeError, RuntimeError):
+                pass
 
     def _set_pixmap(self, pixmap: QPixmap):
         scaled = pixmap.scaled(48, 48, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
@@ -252,7 +256,10 @@ class ProductSearchDropdownPopup(QFrame):
 
         # Refresh list widget items to reflect updated theme colors
         if self.products:
-            self.filter_products(self.parent_input.text() if self.parent_input else "")
+            self.filter_products(
+                self.parent_input.text() if self.parent_input else "",
+                render_widgets=self.isVisible(),
+            )
 
     def set_toypop_connected(self, connected: bool):
         self.toypop_connected = connected
@@ -266,11 +273,41 @@ class ProductSearchDropdownPopup(QFrame):
             color = "#8892a0" if is_dark else "#777777"
             self.lbl_conn.setStyleSheet(f"font-size: 10px; color: {color}; font-weight: bold;")
 
+    def _build_search_blob(self, p: dict) -> str:
+        parts = [
+            str(p.get('name', '')),
+            str(p.get('code', '')),
+            str(p.get('category', '')),
+        ]
+        cats = p.get('categories')
+        if cats:
+            parts.extend(str(c) for c in cats)
+        aliases = p.get('aliases')
+        if aliases:
+            parts.extend(str(a) for a in aliases)
+        return "\0".join(parts).lower()
+
     def set_products(self, products: list):
         self.products = products or []
-        self.filter_products(self.parent_input.text() if self.parent_input else "")
+        for p in self.products:
+            if '_search_blob' not in p:
+                p['_search_blob'] = self._build_search_blob(p)
+        self.filter_products(
+            self.parent_input.text() if self.parent_input else "",
+            render_widgets=self.isVisible(),
+        )
 
-    def filter_products(self, query: str = ""):
+    def add_product(self, product: dict):
+        if not product:
+            return
+        product['_search_blob'] = self._build_search_blob(product)
+        self.products.append(product)
+        if self.isVisible():
+            self.filter_products(self.parent_input.text() if self.parent_input else "", render_widgets=True)
+        else:
+            self._widgets_dirty = True
+
+    def filter_products(self, query: str = "", render_widgets: bool = True):
         """Filters products by query. If query is empty, displays ALL products in local DB."""
         self.user_navigated = False
         q = (query or "").strip().lower()
@@ -279,25 +316,37 @@ class ProductSearchDropdownPopup(QFrame):
         else:
             self.filtered_products = [
                 p for p in self.products
-                if q in p.get('name', '').lower()
-                or q in p.get('code', '').lower()
-                or q in p.get('category', '').lower()
-                or any(q in str(c).lower() for c in p.get('categories', []))
-                or any(q in str(alias).lower() for alias in p.get('aliases', []))
+                if q in (p.get('_search_blob') or self._build_search_blob(p))
             ]
 
-        self.lbl_header.setText(f"📦 Products in Database ({len(self.filtered_products)} of {len(self.products)})")
-        self.list_widget.clear()
+        if not render_widgets:
+            self._widgets_dirty = True
+            return
+
+        self._widgets_dirty = False
+        MAX_VISIBLE_ROWS = 100
+        visible_products = self.filtered_products[:MAX_VISIBLE_ROWS]
+        if len(self.filtered_products) > MAX_VISIBLE_ROWS:
+            self.lbl_header.setText(
+                f"📦 Products in Database (showing {MAX_VISIBLE_ROWS} of {len(self.filtered_products)} matches — type to narrow)"
+            )
+        else:
+            self.lbl_header.setText(f"📦 Products in Database ({len(self.filtered_products)} of {len(self.products)})")
 
         is_dark = (getattr(self, 'theme', 'Light') == 'Dark')
-        for p in self.filtered_products:
-            item = QListWidgetItem(self.list_widget)
-            item.setSizeHint(QSize(400, 62))
-            widget = ProductDropdownItemWidget(p, self.toypop_connected, is_dark=is_dark)
-            self.list_widget.setItemWidget(item, widget)
+        self.list_widget.setUpdatesEnabled(False)
+        try:
+            self.list_widget.clear()
+            for p in visible_products:
+                item = QListWidgetItem(self.list_widget)
+                item.setSizeHint(QSize(400, 62))
+                widget = ProductDropdownItemWidget(p, self.toypop_connected, is_dark=is_dark)
+                self.list_widget.setItemWidget(item, widget)
 
-        if self.filtered_products:
-            self.list_widget.setCurrentRow(0)
+            if visible_products:
+                self.list_widget.setCurrentRow(0)
+        finally:
+            self.list_widget.setUpdatesEnabled(True)
 
     def _on_item_clicked(self, item: QListWidgetItem):
         row = self.list_widget.row(item)
@@ -353,7 +402,7 @@ class ProductSearchLineEdit(QLineEdit):
         # to type the entire barcode string without focus interruptions or UI stutter
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
-        self._filter_timer.setInterval(75)
+        self._filter_timer.setInterval(120)
         self._filter_timer.timeout.connect(self._do_filter)
 
         self.textChanged.connect(self._on_text_changed)

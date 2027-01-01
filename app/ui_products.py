@@ -3,7 +3,7 @@ from PyQt6.QtWidgets import (
     QLineEdit, QPushButton, QHeaderView, QMessageBox, QFormLayout, QComboBox,
     QLabel, QSpinBox
 )
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QIntValidator
 from app.models import ProductModel
 from app.printer import PrinterManager
@@ -94,11 +94,20 @@ class BarcodePrintDialog(QDialog):
 
 
 class ManageProductsDialog(QDialog):
+    PAGE_SIZE = 200
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Manage Products")
         self.resize(800, 600)
         self.printer_manager = PrinterManager()
+        self.products = []
+        self.current_page = 0
+        self.total_products = 0
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(150)
+        self._search_timer.timeout.connect(self._run_search)
         self.init_ui()
         self.load_products()
 
@@ -143,6 +152,17 @@ class ManageProductsDialog(QDialog):
         btn_view_img = QPushButton("🖼 View Image")
         btn_view_img.clicked.connect(self.view_product_image)
 
+        self.btn_prev = QPushButton("◀")
+        self.btn_prev.setFixedWidth(36)
+        self.btn_prev.clicked.connect(self.prev_page)
+        self.lbl_page = QLabel("0 products")
+        self.btn_next = QPushButton("▶")
+        self.btn_next.setFixedWidth(36)
+        self.btn_next.clicked.connect(self.next_page)
+
+        action_layout.addWidget(self.btn_prev)
+        action_layout.addWidget(self.lbl_page)
+        action_layout.addWidget(self.btn_next)
         action_layout.addStretch()
         action_layout.addWidget(btn_view_img)
         action_layout.addWidget(btn_print)
@@ -154,32 +174,51 @@ class ManageProductsDialog(QDialog):
         self.setLayout(layout)
 
     def load_products(self):
-        self.products = ProductModel.get_all_products()
+        query = self.search_bar.text().strip() if hasattr(self, 'search_bar') else ""
+        offset = self.current_page * self.PAGE_SIZE
+        self.products, self.total_products = ProductModel.search_products_paginated(
+            query=query, limit=self.PAGE_SIZE, offset=offset
+        )
         self.update_table(self.products)
+        if self.total_products == 0:
+            self.lbl_page.setText("0 products")
+        else:
+            start = offset + 1
+            end = min(offset + len(self.products), self.total_products)
+            self.lbl_page.setText(f"{start}–{end} of {self.total_products}")
+        self.btn_prev.setEnabled(self.current_page > 0)
+        self.btn_next.setEnabled((offset + self.PAGE_SIZE) < self.total_products)
 
     def search_products(self):
-        query = self.search_bar.text().strip().lower()
-        if not query:
-            self.update_table(self.products)
-            return
-        filtered = [
-            p for p in self.products
-            if query in p.get('name', '').lower()
-            or query in p.get('code', '').lower()
-            or query in p.get('category', '').lower()
-            or any(query in str(c).lower() for c in p.get('categories', []))
-        ]
-        self.update_table(filtered)
+        self._search_timer.start()
+
+    def _run_search(self):
+        self.current_page = 0
+        self.load_products()
+
+    def prev_page(self):
+        if self.current_page > 0:
+            self.current_page -= 1
+            self.load_products()
+
+    def next_page(self):
+        if (self.current_page + 1) * self.PAGE_SIZE < self.total_products:
+            self.current_page += 1
+            self.load_products()
 
     def update_table(self, products):
-        self.table.setRowCount(len(products))
-        for row, p in enumerate(products):
-            self.table.setItem(row, 0, QTableWidgetItem(str(p['id'])))
-            self.table.setItem(row, 1, QTableWidgetItem(p['name']))
-            self.table.setItem(row, 2, QTableWidgetItem(p['code']))
-            self.table.setItem(row, 3, QTableWidgetItem(p['base_unit']))
-            self.table.setItem(row, 4, QTableWidgetItem(f"{p['price_per_unit']:.2f}"))
-            self.table.setItem(row, 5, QTableWidgetItem(p['category']))
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(len(products))
+            for row, p in enumerate(products):
+                self.table.setItem(row, 0, QTableWidgetItem(str(p['id'])))
+                self.table.setItem(row, 1, QTableWidgetItem(p['name']))
+                self.table.setItem(row, 2, QTableWidgetItem(p['code']))
+                self.table.setItem(row, 3, QTableWidgetItem(p['base_unit']))
+                self.table.setItem(row, 4, QTableWidgetItem(f"{p['price_per_unit']:.2f}"))
+                self.table.setItem(row, 5, QTableWidgetItem(p['category']))
+        finally:
+            self.table.setUpdatesEnabled(True)
 
     def add_product(self):
         dlg = ProductDialog(self)
