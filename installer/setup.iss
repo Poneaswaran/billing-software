@@ -78,6 +78,7 @@ var
   PreviousVersion: String;
   UpgradeConfirmed: Boolean;
   DatabaseBackedUp: Boolean;
+  BackupProgressPage: TOutputProgressWizardPage;
 
 function ReadPreviousInstall(RootKey: Integer): Boolean;
 begin
@@ -126,6 +127,10 @@ end;
 
 procedure InitializeWizard();
 begin
+  BackupProgressPage := CreateOutputProgressPage(
+    'Backing Up Local Data',
+    'Safely backing up your existing database before updating ToyPop POS & Billing...'
+  );
   if PreviousInstallDir <> '' then
   begin
     // Keep the application pointed at its existing local data directory.
@@ -208,14 +213,37 @@ begin
   end;
   if not DatabaseBackedUp then
   begin
-    if (not BackupDatabase(ExpandConstant('{app}\data'))) or
-       (not BackupDatabase(ExpandConstant('{app}\_internal\data'))) or
-       (not BackupDatabase(ExpandConstant('{localappdata}\ToyPopBilling\data'))) then
-    begin
-      Result := 'The local database could not be backed up. Setup has stopped to protect your data. Check disk space and folder permissions, then retry.';
-      Exit;
+    BackupProgressPage.SetText('Checking and backing up local SQLite database...', '');
+    BackupProgressPage.SetProgress(0, 3);
+    BackupProgressPage.Show;
+    try
+      BackupProgressPage.SetText('Backing up install data folder...', ExpandConstant('{app}\data'));
+      BackupProgressPage.SetProgress(1, 3);
+      if not BackupDatabase(ExpandConstant('{app}\data')) then
+      begin
+        Result := 'The local database could not be backed up. Setup has stopped to protect your data. Check disk space and folder permissions, then retry.';
+        Exit;
+      end;
+
+      BackupProgressPage.SetText('Backing up internal data folder...', ExpandConstant('{app}\_internal\data'));
+      BackupProgressPage.SetProgress(2, 3);
+      if not BackupDatabase(ExpandConstant('{app}\_internal\data')) then
+      begin
+        Result := 'The local database could not be backed up. Setup has stopped to protect your data. Check disk space and folder permissions, then retry.';
+        Exit;
+      end;
+
+      BackupProgressPage.SetText('Backing up LocalAppData database...', ExpandConstant('{localappdata}\ToyPopBilling\data'));
+      BackupProgressPage.SetProgress(3, 3);
+      if not BackupDatabase(ExpandConstant('{localappdata}\ToyPopBilling\data')) then
+      begin
+        Result := 'The local database could not be backed up. Setup has stopped to protect your data. Check disk space and folder permissions, then retry.';
+        Exit;
+      end;
+      DatabaseBackedUp := True;
+    finally
+      BackupProgressPage.Hide;
     end;
-    DatabaseBackedUp := True;
   end;
 end;
 

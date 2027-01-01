@@ -180,30 +180,100 @@ def ensure_iscc():
     sys.exit(1)
 
 
-def find_escpos_capabilities():
-    """Find capabilities.json from python-escpos."""
+def find_build_python():
+    """Prefer the project's dedicated virtualenv so unrelated global packages aren't bundled."""
+    candidates = []
+    venv_env = os.environ.get("VIRTUAL_ENV")
+    if venv_env:
+        candidates.append(os.path.join(venv_env, "Scripts", "python.exe"))
+    candidates.append(os.path.join(BASE_DIR, ".venv", "Scripts", "python.exe"))
+    user_venvs = os.path.join(os.path.expanduser("~"), ".virtualenvs")
+    if os.path.isdir(user_venvs):
+        for entry in sorted(os.listdir(user_venvs)):
+            if entry.startswith("billing-software"):
+                candidates.append(os.path.join(user_venvs, entry, "Scripts", "python.exe"))
+
+    for c in candidates:
+        if c and os.path.isfile(c):
+            return c
+    return sys.executable
+
+
+def find_escpos_capabilities(python_bin):
+    """Find capabilities.json from python-escpos inside the target Python environment."""
     try:
-        import escpos
-        cap_file = os.path.join(os.path.dirname(escpos.__file__), "capabilities.json")
-        if os.path.exists(cap_file):
+        res = subprocess.run(
+            [python_bin, "-c", "import escpos, os; print(os.path.join(os.path.dirname(escpos.__file__), 'capabilities.json'))"],
+            capture_output=True, text=True, timeout=10
+        )
+        cap_file = res.stdout.strip()
+        if cap_file and os.path.exists(cap_file):
             return cap_file
     except Exception:
         pass
     return None
 
 
+def _render_progress(label, pct, detail=""):
+    pct = max(0, min(100, int(pct)))
+    filled = pct // 5
+    bar = "#" * filled + "-" * (20 - filled)
+    suffix = f" | {detail}" if detail else ""
+    line = f"[{label}] [{bar}] {pct:3d}%{suffix}"
+    if sys.stdout.isatty():
+        sys.stdout.write(f"\r{line:<95}")
+        sys.stdout.flush()
+    else:
+        print(line, flush=True)
+
+
+def _stream_process_progress(cmd, cwd, label, on_line):
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    tail = []
+    start = time.time()
+    last_print = 0.0
+    for raw_line in proc.stdout:
+        line = raw_line.rstrip()
+        if line:
+            tail.append(line)
+            if len(tail) > 40:
+                tail.pop(0)
+        now = time.time()
+        update = on_line(line, now - start)
+        if update is not None and (now - last_print >= 0.4 or update[0] >= 100):
+            pct, detail = update
+            _render_progress(label, pct, f"{detail} ({now - start:.1f}s)")
+            last_print = now
+
+    rc = proc.wait()
+    if sys.stdout.isatty():
+        print()
+    if rc != 0:
+        print("\n--- Last output lines ---")
+        for l in tail:
+            print(l)
+    return rc
+
+
 def run_pyinstaller():
     """Build the application using PyInstaller into onedir format."""
     print_step("Step 3: Compiling Application with PyInstaller")
-    
-    cap_file = find_escpos_capabilities()
+
+    python_bin = find_build_python()
+    print(f"[*] Using Python: {python_bin}")
+
+    cap_file = find_escpos_capabilities(python_bin)
     if not cap_file:
         print("[!] Warning: escpos capabilities.json not found in python environment.")
-
-    python_bin = sys.executable
-    venv_py = os.path.join(BASE_DIR, ".venv", "Scripts", "python.exe")
-    if os.path.exists(venv_py):
-        python_bin = venv_py
 
     cmd = [
         python_bin, "-m", "PyInstaller",
@@ -242,10 +312,31 @@ def run_pyinstaller():
     cmd.append("run.py")
 
     print(f"[*] Running command:\n{' '.join(cmd)}\n")
-    res = subprocess.run(cmd, cwd=BASE_DIR)
-    if res.returncode != 0:
+    stage = {"pct": 5}
+    milestones = [
+        ("Analyzing ", 15, "Analyzing imports"),
+        ("Processing module hook", 30, "Processing PyInstaller hooks"),
+        ("Looking for", 45, "Resolving DLLs & binaries"),
+        ("Building PYZ", 65, "Building PYZ archive"),
+        ("Building PKG", 78, "Building PKG"),
+        ("Building EXE", 88, "Building ToyPopBilling.exe"),
+        ("Building COLLECT", 95, "Collecting runtime files"),
+        ("Building COLLECT from COLLECT-00.toc completed successfully", 100, "Bundle complete"),
+    ]
+
+    def on_pyinstaller_line(line, _elapsed):
+        for marker, pct, msg in milestones:
+            if marker in line and pct > stage["pct"]:
+                stage["pct"] = pct
+                return pct, msg
+        return None
+
+    _render_progress("PyInstaller", 5, "Starting (0.0s)")
+    rc = _stream_process_progress(cmd, BASE_DIR, "PyInstaller", on_pyinstaller_line)
+    if rc != 0:
         print("[ERROR] PyInstaller compilation failed!")
-        sys.exit(res.returncode)
+        sys.exit(rc)
+    _render_progress("PyInstaller", 100, "Done")
 
     exe_path = os.path.join(APP_DIST_DIR, "ToyPopBilling.exe")
     if not os.path.exists(exe_path):
@@ -260,12 +351,33 @@ def run_inno_setup(iscc_path, version: str):
     print_step("Step 4: Compiling Windows Installation Wizard with Inno Setup")
     os.makedirs(INSTALLER_DIST_DIR, exist_ok=True)
 
+    total_files = 0
+    if os.path.isdir(APP_DIST_DIR):
+        for _root, _dirs, files in os.walk(APP_DIST_DIR):
+            total_files += len(files)
+    total_files = max(total_files, 1)
+
     cmd = [iscc_path, ISS_SCRIPT]
-    print(f"[*] Running Inno Setup:\n{' '.join(cmd)}\n")
-    res = subprocess.run(cmd, cwd=os.path.join(BASE_DIR, "installer"))
-    if res.returncode != 0:
+    print(f"[*] Running Inno Setup ({total_files} bundled files to compress)...\n")
+    state = {"count": 0}
+
+    def on_inno_line(line, _elapsed):
+        stripped = line.strip()
+        if stripped.startswith("Compressing:"):
+            state["count"] += 1
+            pct = min(98, int((state["count"] / total_files) * 95) + 2)
+            fname = os.path.basename(stripped.split("Compressing:", 1)[1].strip())
+            return pct, f"{state['count']}/{total_files} ({fname})"
+        if "Successful compile" in line or "Saving" in line:
+            return 99, "Finalizing setup.exe"
+        return None
+
+    _render_progress("Inno Setup", 1, f"0/{total_files} files")
+    rc = _stream_process_progress(cmd, os.path.join(BASE_DIR, "installer"), "Inno Setup", on_inno_line)
+    if rc != 0:
         print("[ERROR] Inno Setup compilation failed!")
-        sys.exit(res.returncode)
+        sys.exit(rc)
+    _render_progress("Inno Setup", 100, f"{total_files}/{total_files} complete")
 
     installer_file = os.path.join(INSTALLER_DIST_DIR, f"ToyPopBilling_Setup_v{version}.exe")
     if not os.path.exists(installer_file):
