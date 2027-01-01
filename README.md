@@ -87,7 +87,7 @@ python run.py
 
 ## 📦 Building for Windows & Installation Wizard
 
-To build the complete **Windows Installation Wizard** (`ToyPopBilling_Setup_v1.0.7.exe`):
+To build the complete **Windows Installation Wizard** (`ToyPopBilling_Setup_v1.0.8.exe`):
 
 ```bash
 # Option 1: Using the master build script (recommended)
